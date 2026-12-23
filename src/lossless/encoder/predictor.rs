@@ -1476,7 +1476,8 @@ mod tests {
         let mut seed = 0x7f4a_7c15u32;
         for color in [0xff0d_1117, 0xffff_ffff, 0xff00_0000, 0x8012_3456, 0x0012_3456] {
             let mut argb = vec![color; width * height];
-            for noise in [9 * width + 12, 20 * width + 30, 21 * width + 1] {
+            // The second one lies above and right of the tile at 3, 4.
+            for noise in [9 * width + 12, 31 * width + 32, 21 * width + 1] {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;
                 seed ^= seed << 5;
@@ -1518,9 +1519,10 @@ mod tests {
                     }
                 }
             }
-            for tile in [(5, 1), (3, 4), (5, 4)] {
+            for tile in [(5, 1), (2, 4), (5, 4)] {
                 assert!(flat_tiles.contains(&tile), "{tile:?} of {flat_tiles:?}");
             }
+            assert!(!flat_tiles.contains(&(3, 4)));
             assert!(!flat_tiles.iter().any(|&(x, y)| x == 0 || y == 0));
         }
     }
@@ -1572,7 +1574,9 @@ mod tests {
         let (stride, width, height) = (40, 37, 9);
         let argb: Vec<u32> = (0..stride * height)
             .map(|i| match i % 7 {
-                0..3 => 0xff80_7f81,
+                _ if i / stride % 3 == 1 => 0xff00_0000,
+                0..2 => 0xff80_7f81,
+                2 => rnd() & 0xffff_00ff,
                 3 => rnd() & 0xff00_00ff,
                 4 => 0xff00_0000,
                 _ => rnd(),
