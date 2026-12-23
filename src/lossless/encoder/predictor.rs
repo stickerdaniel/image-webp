@@ -989,7 +989,13 @@ impl Tile {
         self.still.fill(0);
         let mut len = 0;
         for y in 0..height {
-            for &p in &argb[y * stride..y * stride + width] {
+            let row = &argb[y * stride..y * stride + width];
+            let any = row.iter().fold(0, |any, &p| any | p);
+            if any & 0x00ff_ffff == 0 {
+                self.still[0] += width as u32;
+                continue;
+            }
+            for &p in row {
                 self.green[len] = (p >> 8) as u8 as i8;
                 self.red[len] = (p >> 16) as u8 as i8;
                 self.blue[len] = p as u8;
@@ -1003,6 +1009,17 @@ impl Tile {
         self.blue.truncate(len);
         self.transformed.resize(len, 0);
         self.num_still = (n - len) as u32;
+    }
+
+    /// The cost of any multiplier's histogram, `histogram`, when no multiplier changes a pixel.
+    fn still_cost(
+        &mut self,
+        acc: &SlogHisto,
+        histogram: impl FnOnce(&mut Self) -> [u32; 256],
+    ) -> Option<i64> {
+        self.green
+            .is_empty()
+            .then(|| prediction_cost_cross_color(acc, &histogram(self)))
     }
 
     fn red_histogram(&mut self, green_to_red: u8) -> [u32; 256] {
@@ -1051,9 +1068,11 @@ fn cost_cross_color_red(
     prev_y: Multipliers,
     green_to_red: i32,
     acc: &SlogHisto,
+    still_cost: Option<i64>,
 ) -> i64 {
-    let histo = tile.red_histogram(green_to_red as u8);
-    let mut cur_diff = prediction_cost_cross_color(acc, &histo);
+    let mut cur_diff = still_cost.unwrap_or_else(|| {
+        prediction_cost_cross_color(acc, &tile.red_histogram(green_to_red as u8))
+    });
     if green_to_red as u8 == prev_x.green_to_red {
         cur_diff -= BIAS3;
     }
@@ -1075,14 +1094,15 @@ fn best_green_to_red(
     best_tx: &mut Multipliers,
 ) {
     let max_iters = 4 + ((7 * quality) >> 8);
+    let still = tile.still_cost(acc, |t| t.red_histogram(0));
     let mut green_to_red_best = 0i32;
-    let mut best_diff = cost_cross_color_red(tile, prev_x, prev_y, green_to_red_best, acc);
+    let mut best_diff = cost_cross_color_red(tile, prev_x, prev_y, green_to_red_best, acc, still);
     for iter in 0..max_iters {
         let delta = 32 >> iter;
         let mut offset = -delta;
         while offset <= delta {
             let cur = offset + green_to_red_best;
-            let cur_diff = cost_cross_color_red(tile, prev_x, prev_y, cur, acc);
+            let cur_diff = cost_cross_color_red(tile, prev_x, prev_y, cur, acc, still);
             if cur_diff < best_diff {
                 best_diff = cur_diff;
                 green_to_red_best = cur;
@@ -1100,9 +1120,12 @@ fn cost_cross_color_blue(
     green_to_blue: i32,
     red_to_blue: i32,
     acc: &SlogHisto,
+    still_cost: Option<i64>,
 ) -> i64 {
-    let histo = tile.blue_histogram(green_to_blue as u8, red_to_blue as u8);
-    let mut cur_diff = prediction_cost_cross_color(acc, &histo);
+    let mut cur_diff = still_cost.unwrap_or_else(|| {
+        let histo = tile.blue_histogram(green_to_blue as u8, red_to_blue as u8);
+        prediction_cost_cross_color(acc, &histo)
+    });
     if green_to_blue as u8 == prev_x.green_to_blue {
         cur_diff -= BIAS3;
     }
@@ -1153,6 +1176,7 @@ fn best_green_red_to_blue(
     // The search revisits points; their cost depends only on (gb, rb).
     let mut seen = [(0i32, 0i32, 0i64); 1 + 7 * 8];
     let mut num_seen = 0;
+    let still = tile.still_cost(acc, |t| t.blue_histogram(0, 0));
     let mut cost = |tile: &mut Tile, gb: i32, rb: i32| {
         if let Some(&(_, _, c)) = seen[..num_seen]
             .iter()
@@ -1160,7 +1184,7 @@ fn best_green_red_to_blue(
         {
             return c;
         }
-        let c = cost_cross_color_blue(tile, prev_x, prev_y, gb, rb, acc);
+        let c = cost_cross_color_blue(tile, prev_x, prev_y, gb, rb, acc, still);
         seen[num_seen] = (gb, rb, c);
         num_seen += 1;
         c
