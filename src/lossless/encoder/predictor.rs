@@ -346,57 +346,45 @@ fn as256(s: &[u32]) -> &[u32; 256] {
     s[..256].try_into().unwrap()
 }
 
-fn prediction_cost_spatial_histogram(
-    accumulated: &[SlogHisto; 4],
-    tile: &[u32],
-    mode: usize,
-    left_mode: usize,
-    above_mode: usize,
-) -> i64 {
+fn prediction_cost_spatial_histogram(accumulated: &[SlogHisto; 4], tile: &[u32]) -> i64 {
     let mut retval = 0i64;
     for i in 0..4 {
         retval += prediction_cost_bias(&tile[i * 256..], 1, &SPATIAL_BIAS_WEIGHTS);
         retval =
             retval.wrapping_add(accumulated[i].combined_entropy(as256(&tile[i * 256..])) as i64);
     }
-    if mode == left_mode {
-        retval -= SPATIAL_PREDICTOR_BIAS;
-    }
-    if mode == above_mode {
-        retval -= SPATIAL_PREDICTOR_BIAS;
-    }
     retval
 }
 
-/// `UpdateHisto` over a tile's residuals. A channel that is constant across the tile is
-/// counted with one add; the others rotate between four histograms so that runs of one
-/// value do not serialize on a single bin.
+/// `UpdateHisto` over a tile's residuals. The pixels where red, green and blue are predicted
+/// exactly, most of them in a drawing or a screenshot, are counted together, so that their
+/// runs do not serialize on the zero bins.
 #[inline(always)]
 fn update_histo(histo: &mut [u32; HISTO_SIZE], residuals: &[u32]) {
+    let ([alpha, red, green, blue], _) = histo.as_chunks_mut::<256>() else {
+        unreachable!()
+    };
     let first = residuals[0];
-    let diff = residuals.iter().fold(0, |acc, &r| acc | (r ^ first));
-    for (c, plane) in histo.chunks_exact_mut(256).enumerate() {
-        let shift = 24 - 8 * c;
-        let bin = |r: u32| ((r >> shift) & 0xff) as usize;
-        if (diff >> shift) & 0xff == 0 {
-            plane[bin(first)] += residuals.len() as u32;
-        } else {
-            let mut more = [[0u32; 256]; 3];
-            let quads = residuals.chunks_exact(4);
-            for &r in quads.remainder() {
-                plane[bin(r)] += 1;
-            }
-            for q in quads {
-                plane[bin(q[0])] += 1;
-                more[0][bin(q[1])] += 1;
-                more[1][bin(q[2])] += 1;
-                more[2][bin(q[3])] += 1;
-            }
-            for (i, a) in plane.iter_mut().enumerate() {
-                *a += more[0][i] + more[1][i] + more[2][i];
-            }
+    if residuals.iter().fold(0, |d, &r| d | (r ^ first)) >> 24 == 0 {
+        alpha[(first >> 24) as usize] += residuals.len() as u32;
+    } else {
+        for &r in residuals {
+            alpha[(r >> 24) as usize] += 1;
         }
     }
+    let mut exact = 0;
+    for &r in residuals {
+        if r & 0x00ff_ffff == 0 {
+            exact += 1;
+            continue;
+        }
+        red[((r >> 16) & 0xff) as usize] += 1;
+        green[((r >> 8) & 0xff) as usize] += 1;
+        blue[(r & 0xff) as usize] += 1;
+    }
+    red[0] += exact;
+    green[0] += exact;
+    blue[0] += exact;
 }
 
 /// How residuals are taken: `exact` keeps transparent pixels' RGB, a `max_quantization` above
@@ -447,6 +435,62 @@ impl Scratch {
     }
 }
 
+/// A tile where every pixel, and every pixel a predictor reads around it, has one color: mode
+/// 0 leaves `black` as the residual of each of its pixels, the others leave zero.
+#[derive(Clone, Copy)]
+struct FlatTile {
+    black: u32,
+    pixels: u32,
+}
+
+impl FlatTile {
+    /// The flat tile at `x`, `y`, unless it lies on the top or left edge, where the
+    /// predictors differ.
+    fn find(
+        width: usize,
+        height: usize,
+        x: usize,
+        y: usize,
+        max_x: usize,
+        max_y: usize,
+        argb: &[u32],
+        res: Residuals,
+    ) -> Option<Self> {
+        if x == 0 || y == 0 || res.max_quantization > 1 {
+            return None;
+        }
+        let color = argb[y * width + x];
+        if !res.exact && color >> 24 == 0 {
+            return None;
+        }
+        for row in y - 1..y + max_y {
+            let src = row * width + x - 1;
+            let n = max_x + 1 + usize::from(row + 1 < height);
+            if argb[src..src + n].iter().fold(0, |d, &p| d | (p ^ color)) != 0 {
+                return None;
+            }
+        }
+        Some(Self {
+            black: sub_pixels(color, ARGB_BLACK),
+            pixels: (max_x * max_y) as u32,
+        })
+    }
+
+    /// Adds `count` residuals of each mode to the modes' histograms.
+    fn count(self, histos: &mut [u32], modes: u16, count: u32) {
+        let (histos, _) = histos.as_chunks_mut::<HISTO_SIZE>();
+        for (mode, histo) in histos.iter_mut().enumerate() {
+            if modes >> mode & 1 != 0 {
+                let residual = if mode == 0 { self.black } else { 0 };
+                for (c, plane) in histo.chunks_exact_mut(256).enumerate() {
+                    let bin = &mut plane[(residual >> (24 - 8 * c) & 0xff) as usize];
+                    *bin = bin.wrapping_add(count);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_residuals_for_tile(
     width: usize,
@@ -459,12 +503,21 @@ fn compute_residuals_for_tile(
     scratch: &mut Scratch,
     argb: &[u32],
     res: Residuals,
-) {
+) -> Option<FlatTile> {
     let start_x = tile_x << min_bits;
     let start_y = tile_y << min_bits;
     let tile_size = 1 << min_bits;
     let max_y = tile_size.min(height - start_y);
     let max_x = tile_size.min(width - start_x);
+    if let Some(flat) = FlatTile::find(width, height, start_x, start_y, max_x, max_y, argb, res) {
+        for histos in all_argb
+            .chunks_exact_mut(NUM_PRED_MODES * HISTO_SIZE)
+            .take(update_up_to_index + 1)
+        {
+            flat.count(histos, res.modes, flat.pixels);
+        }
+        return Some(flat);
+    }
     let have_left = usize::from(start_x > 0);
     let context_start_x = start_x - have_left;
     let context_width = max_x + have_left + usize::from(max_x < width - start_x);
@@ -519,6 +572,7 @@ fn compute_residuals_for_tile(
     }
     scratch.residuals = residuals;
     scratch.max_diffs = max_diffs;
+    None
 }
 
 fn copy_image_with_prediction(
@@ -678,7 +732,7 @@ fn get_best_predictors_and_sub_sampling(
     let (mut tile_x, mut tile_y) = (0usize, 0usize);
 
     while tile_y < tiles_per_col {
-        compute_residuals_for_tile(
+        let flat = compute_residuals_for_tile(
             width,
             height,
             tile_x,
@@ -706,6 +760,7 @@ fn get_best_predictors_and_sub_sampling(
                 all_modes,
                 &mut all_pred_histos,
                 res.modes,
+                flat.is_some() && subsampling_index == 0,
             );
             if subsampling_index == max_subsampling_index {
                 break;
@@ -727,7 +782,13 @@ fn get_best_predictors_and_sub_sampling(
                 break;
             }
         }
-        all_argb[..HISTO_SIZE * NUM_PRED_MODES * (subsampling_index + 1)].fill(0);
+        let used = &mut all_argb[..HISTO_SIZE * NUM_PRED_MODES * (subsampling_index + 1)];
+        match flat {
+            Some(flat) if subsampling_index == 0 => {
+                flat.count(used, res.modes, flat.pixels.wrapping_neg());
+            }
+            _ => used.fill(0),
+        }
         if subsampling_index == max_subsampling_index {
             if tile_x == tiles_per_row - 1 {
                 max_tile_x = 0;
@@ -793,6 +854,7 @@ fn get_best_predictor_for_tile(
     all_modes: &mut [Vec<u32>],
     all_pred_histos: &mut [u32],
     try_modes: u16,
+    flat: bool,
 ) {
     let modes = &mut all_modes[subsampling_index];
     let left_mode = if tile_x > 0 {
@@ -807,11 +869,23 @@ fn get_best_predictor_for_tile(
     };
     let mut best_diff = i64::MAX;
     let mut best_mode = 0usize;
+    let mut flat_cost = None;
     for mode in (0..NUM_PRED_MODES).filter(|m| try_modes >> m & 1 != 0) {
         let off = (subsampling_index * NUM_PRED_MODES + mode) * HISTO_SIZE;
         let histo = &all_argb[off..off + HISTO_SIZE];
-        let cur_diff =
-            prediction_cost_spatial_histogram(accumulated, histo, mode, left_mode, above_mode);
+        let mut cur_diff = match flat_cost {
+            Some(cost) => cost,
+            None => prediction_cost_spatial_histogram(accumulated, histo),
+        };
+        if flat && mode > 0 {
+            flat_cost = Some(cur_diff);
+        }
+        if mode == left_mode {
+            cur_diff -= SPATIAL_PREDICTOR_BIAS;
+        }
+        if mode == above_mode {
+            cur_diff -= SPATIAL_PREDICTOR_BIAS;
+        }
         if cur_diff < best_diff {
             best_diff = cur_diff;
             best_mode = mode;
@@ -1393,6 +1467,61 @@ mod tests {
             crate::wide::wide(|| update_histo(&mut wide, &argb));
             update_histo(&mut narrow, &argb);
             assert_eq!(wide, narrow, "update_histo {n}");
+        }
+    }
+
+    #[test]
+    fn flat_tiles_count_like_computed_ones() {
+        let (width, height, bits) = (45usize, 37usize, 3u32);
+        let mut seed = 0x7f4a_7c15u32;
+        for color in [0xff0d_1117, 0xffff_ffff, 0xff00_0000, 0x8012_3456, 0x0012_3456] {
+            let mut argb = vec![color; width * height];
+            for noise in [9 * width + 12, 20 * width + 30, 21 * width + 1] {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                argb[noise] = seed;
+            }
+            // Asking for near-lossless keeps the flat path out, and `exact` ignores it.
+            let res = |max_quantization| Residuals {
+                exact: true,
+                max_quantization,
+                subtract_green: false,
+                modes: ALL_MODES,
+            };
+            let mut scratch = Scratch::new(width);
+            let mut flat_tiles = Vec::new();
+            for tile_y in 0..height.div_ceil(8) {
+                for tile_x in 0..width.div_ceil(8) {
+                    let mut count = |res| {
+                        let mut histos = vec![0; 2 * NUM_PRED_MODES * HISTO_SIZE];
+                        let flat = compute_residuals_for_tile(
+                            width,
+                            height,
+                            tile_x,
+                            tile_y,
+                            bits,
+                            1,
+                            &mut histos,
+                            &mut scratch,
+                            &argb,
+                            res,
+                        );
+                        (histos, flat.is_some())
+                    };
+                    let (got, flat) = count(res(1));
+                    let (want, skipped) = count(res(2));
+                    assert!(!skipped);
+                    assert!(got == want, "{color:08x} at {tile_x}, {tile_y}");
+                    if flat {
+                        flat_tiles.push((tile_x, tile_y));
+                    }
+                }
+            }
+            for tile in [(5, 1), (3, 4), (5, 4)] {
+                assert!(flat_tiles.contains(&tile), "{tile:?} of {flat_tiles:?}");
+            }
+            assert!(!flat_tiles.iter().any(|&(x, y)| x == 0 || y == 0));
         }
     }
 
