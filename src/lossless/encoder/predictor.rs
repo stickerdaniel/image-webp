@@ -955,50 +955,54 @@ fn prediction_cost_cross_color(accumulated: &SlogHisto, counts: &[u32; 256]) -> 
     ))
 }
 
-/// The tile's green, red and blue channels, one byte per pixel.
-#[derive(Default)]
+/// The green, red and blue channels of the tile's pixels that a multiplier can change, one
+/// byte per pixel. Where green and red are both zero, every multiplier leaves the pixel as it
+/// is: `still` counts those by their blue.
 struct Tile {
     green: Vec<i8>,
     red: Vec<i8>,
     blue: Vec<u8>,
     transformed: Vec<u8>,
+    still: [u32; 256],
+    num_still: u32,
+}
+
+impl Default for Tile {
+    fn default() -> Self {
+        Self {
+            green: Vec::new(),
+            red: Vec::new(),
+            blue: Vec::new(),
+            transformed: Vec::new(),
+            still: [0; 256],
+            num_still: 0,
+        }
+    }
 }
 
 impl Tile {
     fn load(&mut self, argb: &[u32], stride: usize, width: usize, height: usize) {
-        self.green.clear();
-        self.red.clear();
-        self.blue.clear();
+        let n = width * height;
+        self.green.resize(n, 0);
+        self.red.resize(n, 0);
+        self.blue.resize(n, 0);
+        self.still.fill(0);
+        let mut len = 0;
         for y in 0..height {
-            let row = &argb[y * stride..y * stride + width];
-            self.green.extend(row.iter().map(|&p| (p >> 8) as u8 as i8));
-            self.red.extend(row.iter().map(|&p| (p >> 16) as u8 as i8));
-            self.blue.extend(row.iter().map(|&p| p as u8));
+            for &p in &argb[y * stride..y * stride + width] {
+                self.green[len] = (p >> 8) as u8 as i8;
+                self.red[len] = (p >> 16) as u8 as i8;
+                self.blue[len] = p as u8;
+                let moves = p & 0x00ff_ff00 != 0;
+                self.still[usize::from(p as u8)] += u32::from(!moves);
+                len += usize::from(moves);
+            }
         }
-        self.transformed.resize(self.green.len(), 0);
-    }
-
-    /// Histogram of `transformed`, counted in four interleaved sub-histograms so that
-    /// runs of one value do not serialize on a single bin.
-    #[inline(always)]
-    fn histogram(&self) -> [u32; 256] {
-        let mut h = [[0u32; 256]; 4];
-        let chunks = self.transformed.chunks_exact(4);
-        let rest = chunks.remainder();
-        for c in chunks {
-            h[0][c[0] as usize] += 1;
-            h[1][c[1] as usize] += 1;
-            h[2][c[2] as usize] += 1;
-            h[3][c[3] as usize] += 1;
-        }
-        for &v in rest {
-            h[0][v as usize] += 1;
-        }
-        let mut out = [0u32; 256];
-        for i in 0..256 {
-            out[i] = h[0][i] + h[1][i] + h[2][i] + h[3][i];
-        }
-        out
+        self.green.truncate(len);
+        self.red.truncate(len);
+        self.blue.truncate(len);
+        self.transformed.resize(len, 0);
+        self.num_still = (n - len) as u32;
     }
 
     fn red_histogram(&mut self, green_to_red: u8) -> [u32; 256] {
@@ -1007,8 +1011,10 @@ impl Tile {
             for ((o, &g), &r) in self.transformed.iter_mut().zip(&self.green).zip(&self.red) {
                 *o = (r as u8).wrapping_sub(((m * i16::from(g)) >> 5) as u8);
             }
-            self.histogram()
-        })
+        });
+        let mut counts = [0; 256];
+        counts[0] = self.num_still;
+        self.count_into(counts)
     }
 
     fn blue_histogram(&mut self, green_to_blue: u8, red_to_blue: u8) -> [u32; 256] {
@@ -1025,8 +1031,15 @@ impl Tile {
                     .wrapping_sub(((mg * i16::from(g)) >> 5) as u8)
                     .wrapping_sub(((mr * i16::from(r)) >> 5) as u8);
             }
-            self.histogram()
-        })
+        });
+        self.count_into(self.still)
+    }
+
+    fn count_into(&self, mut counts: [u32; 256]) -> [u32; 256] {
+        for &v in &self.transformed {
+            counts[usize::from(v)] += 1;
+        }
+        counts
     }
 }
 
@@ -1405,7 +1418,12 @@ mod tests {
         };
         let (stride, width, height) = (40, 37, 9);
         let argb: Vec<u32> = (0..stride * height)
-            .map(|i| if i % 7 < 3 { 0xff80_7f81 } else { rnd() })
+            .map(|i| match i % 7 {
+                0..3 => 0xff80_7f81,
+                3 => rnd() & 0xff00_00ff,
+                4 => 0xff00_0000,
+                _ => rnd(),
+            })
             .collect();
         let mut tile = Tile::default();
         tile.load(&argb, stride, width, height);
